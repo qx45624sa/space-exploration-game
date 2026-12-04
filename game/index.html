@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Starfall Survey — Chart the Kestrel System</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070f; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Starfall Survey: fly your survey ship, scan planets, harvest resources and chart the whole Kestrel system"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* STARFALL SURVEY — chart the Kestrel system.
+   A complete 2D space exploration game in one file, no network, no libraries.
+   Fly the survey ship SV Kestrel, scan 7 destinations, harvest their resources,
+   sell cargo at Helios Gate, and dock home once the whole system is charted.
+   Controls: WASD / arrows thrust, Space brake, E scan / harvest, P pause,
+   R restart, M sound, Enter start. Mouse: click the on-screen buttons. */
+const VIEW_W = 1280, VIEW_H = 720;
+const WORLD = { w: 3200, h: 2400 };
+const STEP = 1 / 60;
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') || '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : 20261204;
+
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(seed);
+
+// ---- the system: 7 destinations worth reaching ----
+const BODIES = [
+  { id: 'gate', name: 'HELIOS GATE', kind: 'station', x: 1600, y: 1200, r: 46, color: '#9fd8ff',
+    sub: 'Home station · refuel · sell · repair', res: null, resName: '', amount: 0,
+    text: 'Helios Gate, home port of the survey. Dock here to refuel, sell cargo and repair the hull.' },
+  { id: 'aurelia', name: 'AURELIA', kind: 'planet', x: 980, y: 640, r: 74, color: '#e8a34c',
+    sub: 'Desert world · rich ore', res: 'ore', resName: 'Ore', amount: 40,
+    text: 'Aurelia: wind-scoured dunes hide veins of heavy ore under the rust-red sand.' },
+  { id: 'thalassa', name: 'THALASSA', kind: 'moon', x: 2280, y: 560, r: 58, color: '#7fd4e8',
+    sub: 'Ice moon · water ice', res: 'ice', resName: 'Ice', amount: 40,
+    text: 'Thalassa: a frozen ocean moon. Its ice can be cracked into fuel — a lifeline out here.' },
+  { id: 'pyre', name: 'PYRE', kind: 'planet', x: 2560, y: 1780, r: 66, color: '#e5533a',
+    sub: 'Volcanic world · crystals', res: 'crystal', resName: 'Crystals', amount: 30,
+    text: 'Pyre: rivers of lava and crystal spires. Rare lattice crystals grow in the cooling flows.' },
+  { id: 'verdant', name: 'VERDANT', kind: 'planet', x: 700, y: 1820, r: 80, color: '#6fce7a',
+    sub: 'Garden world · biosamples', res: 'bio', resName: 'Biosamples', amount: 30,
+    text: 'Verdant: the only living world in the system. Its forests hold biosamples worth a fortune.' },
+  { id: 'meridian', name: 'SS MERIDIAN', kind: 'derelict', x: 1900, y: 300, r: 40, color: '#c9a86a',
+    sub: 'Derelict ark · lost data', res: 'data', resName: 'Data cores', amount: 25,
+    text: 'SS Meridian: a colony ark, silent for forty years. Its data cores still hold the old charts.' },
+  { id: 'shimmer', name: 'THE SHIMMER', kind: 'anomaly', x: 2900, y: 1300, r: 52, color: '#c78bf0',
+    sub: 'Anomaly · strange signal', res: 'data', resName: 'Signal data', amount: 25,
+    text: 'The Shimmer: a pulsing anomaly that should not exist. Its signal rewrites itself as you watch.' },
+];
+const CARGO_CAP = 100;
+const ORE_PRICE = { ore: 12, ice: 8, crystal: 30, bio: 25, data: 40 };
+
+// ---- starfield + nebulae (seeded, so screenshots repeat) ----
+const STARS = [];
+for (let i = 0; i < 260; i++) STARS.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, r: 0.5 + rng() * 1.6, tw: rng() * 6.28, layer: rng() < 0.5 ? 0.35 : 0.65 });
+const NEBULAE = [];
+for (let i = 0; i < 14; i++) NEBULAE.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, r: 180 + rng() * 320, c: ['#1c2f5e', '#3a1c4e', '#123f3a', '#4e2a1c'][i % 4] });
+
+// ---- asteroids: a belt between Aurelia and Thalassa ----
+const ASTEROIDS = [];
+for (let i = 0; i < 26; i++) {
+  const a = rng() * 6.283, d = 380 + rng() * 260;
+  ASTEROIDS.push({ x: 1650 + Math.cos(a) * d, y: 600 + Math.sin(a) * d * 0.55, r: 9 + rng() * 16,
+    vx: (rng() - 0.5) * 14, vy: (rng() - 0.5) * 14, rot: rng() * 6.28, vr: (rng() - 0.5) * 0.6, seed: rng() * 10 });
+}
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+function newShip() {
+  return { x: 1600, y: 1330, vx: 0, vy: 0, angle: -Math.PI / 2, fuel: 100, hull: 100,
+    cargo: { ore: 0, ice: 0, crystal: 0, bio: 0, data: 0 }, credits: 50, dataPts: 0,
+    score: 0, discovered: 0, docked: false };
+}
+function newState() {
+  const bodies = BODIES.map(b => ({ ...b, found: false, left: b.amount }));
+  return { ship: newShip(), bodies, log: [], time: 0, scanTarget: null, scanT: 0,
+    harvestCd: 0, msg: '', msgT: 0, win: false, loseReason: '', particles: [], camX: 1600, camY: 1200 };
+}
+let S = newState();
+let screen = 'title'; // title | play | paused | over
+let best = 0;
+try { best = Number.parseInt(window.localStorage.getItem('starfall-survey.best') || '0', 10) || 0; } catch (e) { best = 0; }
+let muted = false;
+let audioCtx = null;
+
+function log(text) {
+  S.log.unshift({ t: S.time, text });
+  if (S.log.length > 7) S.log.length = 7;
+}
+function fmtTime(t) {
+  const m = Math.floor(t / 60), s = Math.floor(t % 60);
+  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+}
+function cargoTotal() {
+  const c = S.ship.cargo;
+  return c.ore + c.ice + c.crystal + c.bio + c.data;
+}
+function announce(m) { statusEl.textContent = m; }
+function beep(freq, dur, type) {
+  if (muted) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio unavailable */ }
+}
+
+// ---- input: thrust keys held, one-shot actions queued ----
+const keys = {};
+const ACTION = { confirm: 1, pause: 2, interact: 4 };
+let actions = 0;
+const THRUST = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD']);
+window.addEventListener('keydown', (e) => {
+  if (THRUST.has(e.code) || e.code === 'Space') { keys[e.code] = true; e.preventDefault(); }
+  else if (e.code === 'Enter' || e.code === 'Space') { if (!e.repeat) actions |= ACTION.confirm; e.preventDefault(); }
+  else if (e.code === 'KeyE') { if (!e.repeat) actions |= ACTION.interact; }
+  else if (e.code === 'KeyP' || e.code === 'Escape') { if (!e.repeat) actions |= ACTION.pause; }
+  else if (e.code === 'KeyR') { if (!e.repeat) restart(); }
+  else if (e.code === 'KeyM') { if (!e.repeat) { muted = !muted; } }
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+canvas.addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (VIEW_W / r.width), y = (e.clientY - r.top) * (VIEW_H / r.height);
+  const btn = clickButton(x, y);
+  if (btn) { actions |= btn; }
+  else actions |= ACTION.confirm;
+});
+function takeActions() { const a = actions; actions = 0; return a; }
+function thrustVec() {
+  let x = 0, y = 0;
+  if (keys.ArrowUp || keys.KeyW) y -= 1;
+  if (keys.ArrowDown || keys.KeyS) y += 1;
+  if (keys.ArrowLeft || keys.KeyA) x -= 1;
+  if (keys.ArrowRight || keys.KeyD) x += 1;
+  if (x && y) { x *= 0.7071; y *= 0.7071; }
+  return { x, y };
+}
+function nearestBody(x, y, pad) {
+  let bestB = null, bestD = Infinity;
+  for (const b of S.bodies) {
+    const d = Math.hypot(b.x - x, b.y - y) - b.r;
+    if (d < bestD) { bestD = d; bestB = b; }
+  }
+  return bestD <= pad ? { body: bestB, dist: bestD } : null;
+}
+
+function restart() {
+  S = newState();
+  screen = 'play';
+  announce('Survey started. Chart all 7 destinations, then dock at Helios Gate.');
+}
+
+function addParticles(x, y, n, color, spread) {
+  for (let i = 0; i < n; i++) {
+    S.particles.push({ x, y, vx: (Math.random() - 0.5) * spread, vy: (Math.random() - 0.5) * spread,
+      life: 0.5 + Math.random() * 0.5, max: 1, color, r: 1.5 + Math.random() * 2 });
+  }
+  if (S.particles.length > 220) S.particles.splice(0, S.particles.length - 220);
+}
+
+// ---- simulation: one fixed step ----
+function step(dt) {
+  const sh = S.ship;
+  S.time += dt;
+  if (S.harvestCd > 0) S.harvestCd -= dt;
+  if (S.msgT > 0) S.msgT -= dt;
+  const tv = thrustVec();
+  const thrusting = (tv.x || tv.y) && sh.fuel > 0 && !sh.docked;
+  if (thrusting) {
+    sh.vx += tv.x * 430 * dt; sh.vy += tv.y * 430 * dt;
+    sh.fuel = Math.max(0, sh.fuel - 1.6 * dt);
+    const sp = Math.hypot(sh.vx, sh.vy);
+    if (sp > 8) sh.angle = Math.atan2(sh.vy, sh.vx);
+    if (Math.random() < 0.5) addParticles(sh.x - Math.cos(sh.angle) * 16, sh.y - Math.sin(sh.angle) * 16, 1, '#ffb347', 30);
+  }
+  // drag + brake
+  const drag = keys.Space ? 2.6 : 0.22;
+  sh.vx -= sh.vx * drag * dt; sh.vy -= sh.vy * drag * dt;
+  const sp = Math.hypot(sh.vx, sh.vy);
+  if (sp > 430) { sh.vx *= 430 / sp; sh.vy *= 430 / sp; }
+  sh.x += sh.vx * dt; sh.y += sh.vy * dt;
+  sh.x = Math.max(30, Math.min(WORLD.w - 30, sh.x));
+  sh.y = Math.max(30, Math.min(WORLD.h - 30, sh.y));
+
+  // camera follows the ship, clamped to the world
+  const tx = Math.max(VIEW_W / 2, Math.min(WORLD.w - VIEW_W / 2, sh.x));
+  const ty = Math.max(VIEW_H / 2, Math.min(WORLD.h - VIEW_H / 2, sh.y));
+  S.camX += (tx - S.camX) * Math.min(1, 5 * dt);
+  S.camY += (ty - S.camY) * Math.min(1, 5 * dt);
+
+  // asteroids drift and wrap inside the belt
+  for (const a of ASTEROIDS) {
+    a.x += a.vx * dt; a.y += a.vy * dt; a.rot += a.vr * dt;
+    if (a.x < 1150) a.x = 2150; if (a.x > 2150) a.x = 1150;
+    if (a.y < 250) a.y = 950; if (a.y > 950) a.y = 250;
+    const d = Math.hypot(a.x - sh.x, a.y - sh.y);
+    if (d < a.r + 12 && !sh.docked) {
+      sh.hull -= 10;
+      sh.vx += (sh.x - a.x) / (d || 1) * 160; sh.vy += (sh.y - a.y) / (d || 1) * 160;
+      a.vx = -a.vx; a.vy = -a.vy;
+      addParticles(sh.x, sh.y, 10, '#ff6b5e', 140);
+      beep(110, 0.25, 'square');
+      S.msg = 'Hull hit! Asteroid strike −10 hull.'; S.msgT = 2;
+      if (sh.hull <= 0) { sh.hull = 0; return endGame(false, 'Hull destroyed by asteroids.'); }
+    }
+  }
+
+  // planet / station collision: hard hit hurts, gentle touch bounces
+  for (const b of S.bodies) {
+    const d = Math.hypot(b.x - sh.x, b.y - sh.y);
+    const minD = b.r + 12;
+    if (d < minD && !sh.docked) {
+      const nx = (sh.x - b.x) / (d || 1), ny = (sh.y - b.y) / (d || 1);
+      const into = sh.vx * nx + sh.vy * ny;
+      sh.x = b.x + nx * minD; sh.y = b.y + ny * minD;
+      if (into < -170) {
+        sh.hull -= 14;
+        addParticles(sh.x, sh.y, 12, '#ff6b5e', 160);
+        beep(90, 0.3, 'square');
+        S.msg = 'Hard impact! −14 hull. Approach slowly.'; S.msgT = 2;
+        if (sh.hull <= 0) { sh.hull = 0; return endGame(false, 'Hull destroyed on impact.'); }
+      }
+      sh.vx -= nx * into * 1.6; sh.vy -= ny * into * 1.6;
+    }
+  }
+
+  // scanning: stand close to an unscanned body and it scans on its own
+  const near = nearestBody(sh.x, sh.y, 95);
+  if (near && !near.body.found && !sh.docked) {
+    if (S.scanTarget !== near.body.id) { S.scanTarget = near.body.id; S.scanT = 0; }
+    S.scanT += dt / 1.6;
+    if (Math.random() < 0.08) addParticles(near.body.x, near.body.y, 1, '#8ef0ff', 60);
+    if (S.scanT >= 1) {
+      const b = near.body;
+      b.found = true; sh.discovered += 1; sh.dataPts += 15; sh.score += 1000;
+      log('Charted ' + b.name + ' — ' + b.text);
+      beep(880, 0.18, 'sine'); setTimeout(() => beep(1320, 0.22, 'sine'), 120);
+      S.msg = b.name + ' charted! +' + 1000 + ' pts, +15 data.'; S.msgT = 3;
+      S.scanTarget = null; S.scanT = 0;
+      announce(b.name + ' charted. ' + sh.discovered + ' of 7 destinations found.');
+    }
+  } else { S.scanTarget = null; S.scanT = 0; }
+
+  // docking at Helios Gate: slow + close = docked
+  const gate = S.bodies[0];
+  const gd = Math.hypot(gate.x - sh.x, gate.y - sh.y);
+  if (gd < gate.r + 55 && Math.hypot(sh.vx, sh.vy) < 70 && !sh.docked) {
+    sh.docked = true;
+    sh.vx = 0; sh.vy = 0;
+    sh.fuel = 100;
+    if (sh.hull < 100) { const cost = Math.min(sh.credits, Math.ceil((100 - sh.hull) * 0.5)); sh.credits -= cost; sh.hull = 100; }
+    const c = sh.cargo, total = cargoTotal();
+    let earned = 0;
+    for (const k in c) { earned += c[k] * ORE_PRICE[k]; c[k] = 0; }
+    sh.credits += earned; sh.score += earned * 2;
+    log('Docked at Helios Gate — refuelled, hull repaired, sold ' + total + ' cargo for ' + earned + ' cr.');
+    beep(660, 0.15, 'sine');
+    if (sh.discovered >= 7) return endGame(true, '');
+    S.msg = 'Docked. Fuel full, hull repaired, cargo sold for ' + earned + ' cr.'; S.msgT = 3;
+  }
+  if (sh.docked && gd > gate.r + 90) sh.docked = false;
+
+  // fuel out while adrift = stranded
+  if (sh.fuel <= 0 && !sh.docked) return endGame(false, 'Out of fuel, adrift in the dark.');
+
+  // particles age
+  for (let i = S.particles.length - 1; i >= 0; i--) {
+    const p = S.particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.life <= 0) S.particles.splice(i, 1);
+  }
+}
+
+function harvest() {
+  const sh = S.ship;
+  if (sh.docked || S.harvestCd > 0) return;
+  const near = nearestBody(sh.x, sh.y, 80);
+  if (!near || !near.body.found || !near.body.res) { S.msg = 'Nothing to harvest here — scan a world first.'; S.msgT = 2; return; }
+  const b = near.body;
+  if (b.left <= 0) { S.msg = b.name + ' is tapped out.'; S.msgT = 2; return; }
+  if (cargoTotal() >= CARGO_CAP) { S.msg = 'Cargo hold full — sell at Helios Gate.'; S.msgT = 2; return; }
+  const take = Math.min(10, b.left, CARGO_CAP - cargoTotal());
+  b.left -= take; sh.cargo[b.res] += take; sh.score += take * 5;
+  S.harvestCd = 0.8;
+  addParticles(sh.x, sh.y, 12, '#ffd76a', 120);
+  beep(520, 0.12, 'triangle');
+  S.msg = 'Harvested +' + take + ' ' + b.resName + ' from ' + b.name + '.'; S.msgT = 2;
+  log('Harvested ' + take + ' ' + b.resName + ' on ' + b.name + ' (' + b.left + ' left).');
+}
+
+function endGame(won, reason) {
+  S.win = won; S.loseReason = reason;
+  screen = 'over';
+  const sh = S.ship;
+  if (won) {
+    const timeBonus = Math.max(0, 3600 - Math.floor(S.time)) * 2;
+    sh.score += timeBonus;
+    log('MISSION COMPLETE — the Kestrel system is fully charted. Time bonus +' + timeBonus + '.');
+    announce('Mission complete! Score ' + sh.score + '.');
+    beep(523, 0.2, 'sine'); setTimeout(() => beep(659, 0.2, 'sine'), 160); setTimeout(() => beep(784, 0.35, 'sine'), 320);
+  } else {
+    announce('Mission failed. ' + reason);
+    beep(160, 0.5, 'sawtooth');
+  }
+  if (sh.score > best) {
+    best = sh.score;
+    try { window.localStorage.setItem('starfall-survey.best', String(best)); } catch (e) { /* ignore */ }
+  }
+}
+
+// ---- rendering ----
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(canvas.clientWidth * dpr);
+  canvas.height = Math.floor(canvas.clientHeight * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground(camX, camY, t) {
+  ctx.fillStyle = '#05070f';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  for (const n of NEBULAE) {
+    const sx = n.x - camX, sy = n.y - camY;
+    if (sx < -n.r || sx > VIEW_W + n.r || sy < -n.r || sy > VIEW_H + n.r) continue;
+    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, n.r);
+    g.addColorStop(0, n.c + '55'); g.addColorStop(1, n.c + '00');
+    ctx.fillStyle = g;
+    ctx.fillRect(sx - n.r, sy - n.r, n.r * 2, n.r * 2);
+  }
+  for (const s of STARS) {
+    const sx = (s.x - camX * s.layer + VIEW_W * 2) % VIEW_W;
+    const sy = (s.y - camY * s.layer + VIEW_H * 2) % VIEW_H;
+    const a = 0.35 + 0.55 * Math.abs(Math.sin(t * 0.7 + s.tw));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#dfe9ff';
+    ctx.fillRect(sx, sy, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBody(b, camX, camY, t) {
+  const sx = b.x - camX, sy = b.y - camY;
+  if (sx < -160 || sx > VIEW_W + 160 || sy < -160 || sy > VIEW_H + 160) return;
+  // glow
+  const glow = ctx.createRadialGradient(sx, sy, b.r * 0.4, sx, sy, b.r * 2.1);
+  glow.addColorStop(0, b.color + '30'); glow.addColorStop(1, b.color + '00');
+  ctx.fillStyle = glow;
+  ctx.fillRect(sx - b.r * 2.1, sy - b.r * 2.1, b.r * 4.2, b.r * 4.2);
+  if (b.kind === 'station') {
+    ctx.save(); ctx.translate(sx, sy); ctx.rotate(t * 0.25);
+    ctx.strokeStyle = '#9fd8ff'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(0, 0, b.r * 0.78, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = '#2a4a66';
+    ctx.fillRect(-4, -b.r * 0.78, 8, b.r * 1.56);
+    ctx.restore();
+    ctx.fillStyle = '#cfe9ff';
+    ctx.beginPath(); ctx.arc(sx, sy, 12, 0, 6.283); ctx.fill();
+    ctx.fillStyle = '#0b2233';
+    ctx.beginPath(); ctx.arc(sx, sy, 5, 0, 6.283); ctx.fill();
+  } else if (b.kind === 'anomaly') {
+    const pulse = 1 + 0.12 * Math.sin(t * 2.4);
+    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, b.r * pulse);
+    g.addColorStop(0, '#f4e8ff'); g.addColorStop(0.45, b.color); g.addColorStop(1, '#3a1c4e');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(sx, sy, b.r * pulse, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = '#e9d5ff'; ctx.lineWidth = 1.5;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath(); ctx.arc(sx, sy, b.r * (0.5 + i * 0.35) * pulse, t + i * 2, t + i * 2 + 3.6); ctx.stroke();
+    }
+  } else {
+    const g = ctx.createRadialGradient(sx - b.r * 0.35, sy - b.r * 0.35, b.r * 0.1, sx, sy, b.r);
+    g.addColorStop(0, '#ffffff'); g.addColorStop(0.25, b.color); g.addColorStop(1, '#0a0a12');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(sx, sy, b.r, 0, 6.283); ctx.fill();
+    // surface marks: craters / bands
+    ctx.globalAlpha = 0.28; ctx.fillStyle = '#000000';
+    for (let i = 0; i < 5; i++) {
+      const a = (i * 2.399 + b.x * 0.01) % 6.283, d = b.r * (0.25 + (i % 3) * 0.2);
+      ctx.beginPath(); ctx.arc(sx + Math.cos(a) * d, sy + Math.sin(a) * d, b.r * 0.12, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    if (b.id === 'pyre') {
+      ctx.strokeStyle = '#ffb347'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(sx - b.r * 0.6, sy + b.r * 0.2);
+      ctx.quadraticCurveTo(sx, sy - b.r * 0.3, sx + b.r * 0.5, sy + b.r * 0.45); ctx.stroke();
+    }
+    if (b.id === 'verdant') {
+      ctx.strokeStyle = '#2f7a3e'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(sx, sy, b.r * 0.72, 0.4, 2.2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(sx, sy, b.r * 0.72, 3.6, 5.2); ctx.stroke();
+    }
+    if (b.id === 'meridian') {
+      ctx.fillStyle = '#e8d9a8';
+      ctx.fillRect(sx - 26, sy - 4, 52, 8);
+      ctx.fillRect(sx - 8, sy - 14, 16, 28);
+    }
+  }
+  // scan ring while scanning
+  if (S.scanTarget === b.id) {
+    ctx.strokeStyle = '#8ef0ff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sx, sy, b.r + 12 + 6 * Math.sin(t * 6), 0, 6.283); ctx.stroke();
+    ctx.beginPath(); ctx.arc(sx, sy, b.r + 22, -1.57, -1.57 + 6.283 * S.scanT); ctx.stroke();
+  }
+  // label
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = b.found ? '#8ef0ff' : '#eef1f5';
+  ctx.fillText((b.found ? '✓ ' : '') + b.name, sx, sy + b.r + 20);
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = '#9aa5b8';
+  ctx.fillText(b.sub, sx, sy + b.r + 36);
+  if (b.found && b.res && b.left > 0) {
+    ctx.fillStyle = '#ffd76a';
+    ctx.fillText(b.resName + ' left: ' + b.left, sx, sy + b.r + 52);
+  }
+}
+
+function drawShip(camX, camY) {
+  const sh = S.ship;
+  const sx = sh.x - camX, sy = sh.y - camY;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(sh.angle);
+  const thrusting = (keys.ArrowUp || keys.KeyW || keys.ArrowDown || keys.KeyS || keys.ArrowLeft || keys.KeyA || keys.ArrowRight || keys.KeyD) && sh.fuel > 0;
+  if (thrusting) {
+    const fl = 12 + Math.random() * 10;
+    ctx.fillStyle = '#ffb347';
+    ctx.beginPath(); ctx.moveTo(-12, -5); ctx.lineTo(-12 - fl, 0); ctx.lineTo(-12, 5); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#e8eef7';
+  ctx.beginPath(); ctx.moveTo(18, 0); ctx.lineTo(-12, -10); ctx.lineTo(-7, 0); ctx.lineTo(-12, 10); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#4fc3f7';
+  ctx.beginPath(); ctx.arc(2, 0, 4, 0, 6.283); ctx.fill();
+  ctx.restore();
+  // scan progress bar above the ship
+  if (S.scanTarget) {
+    ctx.fillStyle = '#00000088';
+    ctx.fillRect(sx - 34, sy - 34, 68, 8);
+    ctx.fillStyle = '#8ef0ff';
+    ctx.fillRect(sx - 33, sy - 33, 66 * S.scanT, 6);
+    ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#8ef0ff';
+    ctx.fillText('SCANNING… ' + Math.floor(S.scanT * 100) + '%', sx, sy - 40);
+  }
+}
+
+function bar(x, y, w, h, frac, color, label, text) {
+  ctx.fillStyle = '#00000099'; roundRect(x, y, w, h, 4); ctx.fill();
+  ctx.fillStyle = color; roundRect(x + 1, y + 1, Math.max(0, (w - 2) * Math.min(1, Math.max(0, frac))), h - 2, 3); ctx.fill();
+  ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillStyle = '#eef1f5';
+  ctx.fillText(label, x + 6, y + h - 4);
+  ctx.textAlign = 'right';
+  ctx.fillText(text, x + w - 6, y + h - 4);
+  ctx.textAlign = 'left';
+}
+
+function drawHUD(t) {
+  const sh = S.ship;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#00000088'; ctx.fillRect(0, 0, VIEW_W, 54);
+  ctx.font = 'bold 20px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+  ctx.fillText('✦ STARFALL SURVEY', 14, 24);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#9aa5b8';
+  ctx.fillText('Chart ' + sh.discovered + '/7 destinations · then dock at Helios Gate', 14, 44);
+  ctx.font = 'bold 15px system-ui, sans-serif'; ctx.fillStyle = '#ffd76a';
+  ctx.textAlign = 'right';
+  ctx.fillText('SCORE ' + sh.score.toLocaleString('en-US'), VIEW_W - 14, 22);
+  ctx.fillStyle = '#eef1f5'; ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('⏱ ' + fmtTime(S.time) + '   ◆ ' + sh.credits + ' cr   ⬢ ' + sh.dataPts + ' data', VIEW_W - 14, 42);
+  ctx.textAlign = 'left';
+  // resource bars, bottom-left
+  bar(14, VIEW_H - 64, 210, 18, sh.fuel / 100, sh.fuel < 25 ? '#e5534b' : '#4fc3f7', 'FUEL', Math.floor(sh.fuel) + '%');
+  bar(14, VIEW_H - 42, 210, 18, sh.hull / 100, sh.hull < 30 ? '#e5534b' : '#6fce7a', 'HULL', Math.floor(sh.hull) + '%');
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+  const c = sh.cargo;
+  ctx.fillText('CARGO ' + cargoTotal() + '/' + CARGO_CAP + ' · ore ' + c.ore + ' · ice ' + c.ice + ' · crystal ' + c.crystal + ' · bio ' + c.bio + ' · data ' + c.data, 14, VIEW_H - 12);
+  // discovery log, left side under the header
+  ctx.fillStyle = '#00000088'; roundRect(14, 66, 330, 22 + Math.min(7, S.log.length) * 17 + 8, 8); ctx.fill();
+  ctx.font = 'bold 12px system-ui, sans-serif'; ctx.fillStyle = '#8ef0ff';
+  ctx.fillText('▸ DISCOVERY LOG', 24, 84);
+  ctx.font = '12px system-ui, sans-serif';
+  S.log.forEach((e, i) => {
+    ctx.fillStyle = i === 0 ? '#eef1f5' : '#9aa5b8';
+    ctx.fillText('[' + fmtTime(e.t) + '] ' + e.text.slice(0, 40), 24, 104 + i * 17);
+  });
+  // minimap, top-right below the header
+  const mw = 190, mh = 142, mx = VIEW_W - mw - 14, my = 64;
+  ctx.fillStyle = '#00000088'; roundRect(mx, my, mw, mh, 8); ctx.fill();
+  ctx.strokeStyle = '#2a3040'; ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
+  for (const b of S.bodies) {
+    ctx.fillStyle = b.found ? b.color : '#5a6478';
+    ctx.beginPath(); ctx.arc(mx + b.x / WORLD.w * mw, my + b.y / WORLD.h * mh, b.id === 'gate' ? 5 : 4, 0, 6.283); ctx.fill();
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(mx + sh.x / WORLD.w * mw, my + sh.y / WORLD.h * mh, 3.5, 0, 6.283); ctx.fill();
+  ctx.font = '10px system-ui, sans-serif'; ctx.fillStyle = '#9aa5b8';
+  ctx.fillText('KESTREL SYSTEM', mx + 6, my + mh - 6);
+  // context hint, bottom-centre
+  const near = nearestBody(sh.x, sh.y, 95);
+  let hint = 'WASD / arrows fly · Space brake · E harvest · P pause · R restart';
+  if (sh.docked) hint = 'Docked at Helios Gate — refuelled & repaired. Fly out to keep exploring (E to undock is automatic).';
+  else if (near && !near.body.found) hint = 'Scanning ' + near.body.name + '… hold position.';
+  else if (near && near.body.found && near.body.res && near.body.left > 0) hint = 'Press E to harvest ' + near.body.resName + ' from ' + near.body.name + ' (' + near.body.left + ' left).';
+  else if (near && near.body.id === 'gate') hint = 'Slow down near Helios Gate to dock.';
+  ctx.font = '13px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#00000088';
+  const hw = ctx.measureText(hint).width + 24;
+  roundRect(VIEW_W / 2 - hw / 2, VIEW_H - 30, hw, 22, 11); ctx.fill();
+  ctx.fillStyle = '#ffd76a';
+  ctx.fillText(hint, VIEW_W / 2, VIEW_H - 15);
+  ctx.textAlign = 'left';
+  if (S.msgT > 0) {
+    ctx.font = 'bold 14px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#8ef0ff';
+    ctx.fillText(S.msg, VIEW_W / 2, 78);
+    ctx.textAlign = 'left';
+  }
+  if (sh.fuel < 25 && !sh.docked) {
+    ctx.font = 'bold 15px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = (Math.floor(t * 2) % 2 === 0) ? '#ff6b5e' : '#ffd76a';
+    ctx.fillText('⚠ LOW FUEL — reach Helios Gate or Thalassa ice', VIEW_W / 2, 104);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ---- screens ----
+function panel(x, y, w, h) {
+  ctx.fillStyle = '#0a1020ee'; roundRect(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = '#2a3a55'; ctx.lineWidth = 1.5; roundRect(x, y, w, h, 14); ctx.stroke();
+}
+function button(x, y, w, h, label) {
+  ctx.fillStyle = '#1c5a8a'; roundRect(x, y, w, h, 8); ctx.fill();
+  ctx.strokeStyle = '#4fc3f7'; ctx.lineWidth = 1.5; roundRect(x, y, w, h, 8); ctx.stroke();
+  ctx.font = 'bold 16px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#ffffff';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 6);
+  ctx.textAlign = 'left';
+  return { x, y, w, h, action: ACTION.confirm };
+}
+let lastButtons = [];
+function drawTitle(t) {
+  panel(290, 110, 700, 470);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px system-ui, sans-serif'; ctx.fillStyle = '#ffd76a';
+  ctx.fillText('✦ STARFALL SURVEY', VIEW_W / 2, 180);
+  ctx.font = '18px system-ui, sans-serif'; ctx.fillStyle = '#8ef0ff';
+  ctx.fillText('Chart the Kestrel system — seven destinations, one small ship.', VIEW_W / 2, 214);
+  ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+  const lines = [
+    'Fly with WASD or arrow keys · Space to brake · E to harvest',
+    'Drift close to a world to scan it — scanning charts it in your log.',
+    'Harvest ore, ice, crystals, biosamples and data, then sell at Helios Gate.',
+    'Asteroids hurt. Planets hurt faster. Fuel runs out — refuel at the Gate.',
+    'Chart all 7 destinations, then dock home to complete the mission.',
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, VIEW_W / 2, 258 + i * 26));
+  ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = '#9aa5b8';
+  ctx.fillText('Best score: ' + best.toLocaleString('en-US') + '   ·   P pause · R restart · M sound ' + (muted ? '(muted)' : '(on)'), VIEW_W / 2, 410);
+  lastButtons = [button(VIEW_W / 2 - 130, 440, 260, 52, '▶  LAUNCH  (Enter)')];
+  ctx.fillStyle = '#9aa5b8'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('An original game built for the make.fun space exploration bounty.', VIEW_W / 2, 552);
+  ctx.textAlign = 'left';
+}
+function drawPaused() {
+  ctx.fillStyle = '#05070faa'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  panel(440, 260, 400, 190);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 32px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+  ctx.fillText('PAUSED', VIEW_W / 2, 320);
+  ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#9aa5b8';
+  ctx.fillText('Press P or click Resume to keep flying.', VIEW_W / 2, 352);
+  lastButtons = [button(VIEW_W / 2 - 90, 380, 180, 46, 'Resume')];
+  ctx.textAlign = 'left';
+}
+function drawOver() {
+  const sh = S.ship;
+  ctx.fillStyle = '#05070faa'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  panel(330, 120, 620, 440);
+  ctx.textAlign = 'center';
+  if (S.win) {
+    ctx.font = 'bold 38px system-ui, sans-serif'; ctx.fillStyle = '#ffd76a';
+    ctx.fillText('★ MISSION COMPLETE ★', VIEW_W / 2, 185);
+    ctx.font = '17px system-ui, sans-serif'; ctx.fillStyle = '#8ef0ff';
+    ctx.fillText('The Kestrel system is fully charted. Helios Gate welcomes you home.', VIEW_W / 2, 220);
+  } else {
+    ctx.font = 'bold 38px system-ui, sans-serif'; ctx.fillStyle = '#ff6b5e';
+    ctx.fillText('MISSION FAILED', VIEW_W / 2, 185);
+    ctx.font = '16px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+    ctx.fillText(S.loseReason, VIEW_W / 2, 220);
+  }
+  ctx.font = '16px system-ui, sans-serif'; ctx.fillStyle = '#eef1f5';
+  const rows = [
+    'Destinations charted:  ' + sh.discovered + ' / 7',
+    'Data gathered:  ' + sh.dataPts + '   ·   Credits:  ' + sh.credits,
+    'Mission time:  ' + fmtTime(S.time),
+    'SCORE:  ' + sh.score.toLocaleString('en-US') + '    (best ' + best.toLocaleString('en-US') + ')',
+  ];
+  rows.forEach((r, i) => ctx.fillText(r, VIEW_W / 2, 268 + i * 30));
+  ctx.font = '14px system-ui, sans-serif'; ctx.fillStyle = '#9aa5b8';
+  ctx.fillText('Discovery log — ' + S.log.length + ' entries this flight.', VIEW_W / 2, 410);
+  S.log.slice(0, 3).forEach((e, i) => ctx.fillText('[' + fmtTime(e.t) + '] ' + e.text.slice(0, 70), VIEW_W / 2, 434 + i * 20));
+  lastButtons = [button(VIEW_W / 2 - 130, 490, 260, 50, '↻  FLY AGAIN  (R)')];
+  ctx.textAlign = 'left';
+}
+function clickButton(x, y) {
+  for (const b of lastButtons) {
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b.action;
+  }
+  return 0;
+}
+
+function draw(t) {
+  const scale = Math.min(canvas.width / VIEW_W, canvas.height / VIEW_H);
+  ctx.setTransform(scale, 0, 0, scale, (canvas.width - VIEW_W * scale) / 2, (canvas.height - VIEW_H * scale) / 2);
+  const camX = S.camX - VIEW_W / 2, camY = S.camY - VIEW_H / 2;
+  drawBackground(camX, camY, t);
+  // asteroids
+  for (const a of ASTEROIDS) {
+    const sx = a.x - camX, sy = a.y - camY;
+    if (sx < -40 || sx > VIEW_W + 40 || sy < -40 || sy > VIEW_H + 40) continue;
+    ctx.save(); ctx.translate(sx, sy); ctx.rotate(a.rot);
+    ctx.fillStyle = '#8a7a66';
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const ang = i / 8 * 6.283, rr = a.r * (0.75 + 0.25 * Math.sin(a.seed + i * 2.1));
+      if (i === 0) ctx.moveTo(Math.cos(ang) * rr, Math.sin(ang) * rr); else ctx.lineTo(Math.cos(ang) * rr, Math.sin(ang) * rr);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#5d5142';
+    ctx.beginPath(); ctx.arc(-a.r * 0.3, a.r * 0.2, a.r * 0.25, 0, 6.283); ctx.fill();
+    ctx.restore();
+  }
+  for (const b of S.bodies) drawBody(b, camX, camY, t);
+  for (const p of S.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x - camX, p.y - camY, p.r, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawShip(camX, camY);
+  if (screen === 'play' || screen === 'paused') drawHUD(t);
+  if (screen === 'title') drawTitle(t);
+  else if (screen === 'paused') drawPaused();
+  else if (screen === 'over') drawOver();
+}
+
+// ---- shot staging: deterministic scenes for screenshots ----
+function stageShot(name) {
+  if (name === 'start') {
+    screen = 'title';
+    S.camX = 1650; S.camY = 1150;
+  } else if (name === 'play') {
+    screen = 'play';
+    const sh = S.ship;
+    sh.x = 2380; sh.y = 1650; sh.vx = 60; sh.vy = -20; sh.angle = -0.4;
+    sh.fuel = 72; sh.hull = 88; sh.credits = 214; sh.dataPts = 45; sh.score = 3420; sh.discovered = 3;
+    sh.cargo = { ore: 20, ice: 10, crystal: 0, bio: 0, data: 5 };
+    S.bodies[1].found = true; S.bodies[2].found = true; S.bodies[5].found = true;
+    S.bodies[1].left = 20; S.bodies[2].left = 30;
+    S.scanTarget = 'pyre'; S.scanT = 0.62;
+    S.time = 214;
+    S.log = [
+      { t: 198, text: 'Charted SS MERIDIAN — SS Meridian: a colony ark, silent for forty years.' },
+      { t: 142, text: 'Harvested 10 Ore on AURELIA (30 left).' },
+      { t: 96, text: 'Charted THALASSA — Thalassa: a frozen ocean moon.' },
+      { t: 41, text: 'Charted AURELIA — Aurelia: wind-scoured dunes hide veins of heavy ore.' },
+      { t: 0, text: 'Survey started — chart all 7 destinations, then dock at Helios Gate.' },
+    ];
+    S.camX = 2050; S.camY = 1650;
+  } else if (name === 'end') {
+    screen = 'over';
+    const sh = S.ship;
+    sh.discovered = 7; sh.dataPts = 105; sh.credits = 486; sh.score = 12480; sh.docked = true;
+    S.bodies.forEach(b => { b.found = true; });
+    S.win = true; S.time = 512;
+    S.log = [
+      { t: 512, text: 'MISSION COMPLETE — the Kestrel system is fully charted.' },
+      { t: 498, text: 'Docked at Helios Gate — refuelled, hull repaired, sold 35 cargo.' },
+      { t: 470, text: 'Charted THE SHIMMER — The Shimmer: a pulsing anomaly.' },
+      { t: 390, text: 'Charted PYRE — Pyre: rivers of lava and crystal spires.' },
+    ];
+    S.camX = 1600; S.camY = 1200;
+  }
+  let painted = 0;
+  (function paint() {
+    draw(performance.now() / 1000);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  })();
+}
+
+// ---- main loop ----
+function runGame() {
+  let last = performance.now(), acc = 0;
+  const MAX_FRAME = 0.25;
+  announce('Starfall Survey. Press Enter or click Launch to start.');
+  function frame(now) {
+    requestAnimationFrame(frame);
+    acc += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    const a = takeActions();
+    if (a & ACTION.confirm) {
+      if (screen === 'title') { screen = 'play'; announce('Survey started. Chart all 7 destinations, then dock at Helios Gate.'); }
+      else if (screen === 'over') restart();
+      else if (screen === 'paused') screen = 'play';
+    }
+    if (a & ACTION.pause && (screen === 'play' || screen === 'paused')) {
+      screen = screen === 'play' ? 'paused' : 'play';
+      announce(screen === 'paused' ? 'Paused.' : 'Playing.');
+    }
+    if ((a & ACTION.interact) && screen === 'play') harvest();
+    if (screen === 'play') {
+      while (acc >= STEP && screen === 'play') { step(STEP); acc -= STEP; }
+    } else acc = 0;
+    draw(now / 1000);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === 'play') { screen = 'paused'; announce('Paused.'); }
+  });
+  requestAnimationFrame(frame);
+}
+
+if (shot) stageShot(shot);
+else runGame();
+window.__game = { get state() { return S; }, get screen() { return screen; }, restart, harvest };
+</script>
+</body>
+</html>
